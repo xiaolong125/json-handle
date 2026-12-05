@@ -11,10 +11,38 @@ import java.io.StringReader;
 import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 
 final class JsonDocument {
     static final int MAX_INPUT_LENGTH = 512 * 1024;
     private static final int MAX_NESTING = 128;
+    private static final Pattern ERROR_LOCATION = Pattern.compile(" at line (\\d+) column (\\d+) path ");
+    private static final String STRICT_SYNTAX_ERROR = "Use JsonReader.setStrictness";
+
+    static final class ParseError extends IOException {
+        private final int offset;
+
+        private ParseError(String reason, String input, int offset, IOException cause) {
+            super(describe(reason, input, offset), cause);
+            this.offset = offset;
+        }
+
+        int offset() {
+            return offset;
+        }
+
+        private static String describe(String reason, String input, int offset) {
+            int line = 1;
+            int lineStart = 0;
+            for (int index = 0; index < offset; index++) {
+                if (input.charAt(index) == '\n') {
+                    line++;
+                    lineStart = index + 1;
+                }
+            }
+            return "Line " + line + ", column " + (offset - lineStart + 1) + " · " + reason;
+        }
+    }
 
     enum Kind { OBJECT, ARRAY, STRING, NUMBER, BOOLEAN, NULL }
 
@@ -54,12 +82,93 @@ final class JsonDocument {
             reader.setStrictness(Strictness.STRICT);
             // The formatter and tree handling also traverse nested values, so bound recursive depth at the input.
             reader.setNestingLimit(MAX_NESTING);
-            Value value = readValue(reader);
-            if (reader.peek() != JsonToken.END_DOCUMENT) {
+            Value value;
+            try {
+                value = readValue(reader);
+            } catch (IOException error) {
+                throw locateError(input, error, false);
+            }
+            JsonToken trailingToken;
+            try {
+                trailingToken = reader.peek();
+            } catch (IOException error) {
+                throw locateError(input, error, true);
+            }
+            if (trailingToken != JsonToken.END_DOCUMENT) {
                 throw new IOException("Expected a single JSON value at " + reader.getPath());
             }
             return value;
         }
+    }
+
+    private static IOException locateError(String input, IOException error, boolean afterRoot) {
+        String message = error.getMessage();
+        if (message == null) {
+            return error;
+        }
+        var location = ERROR_LOCATION.matcher(message);
+        if (!location.find()) {
+            return error;
+        }
+        String reason = message.substring(0, location.start());
+        int line = Integer.parseInt(location.group(1));
+        int column = Integer.parseInt(location.group(2));
+        int lineStart = input.startsWith("\ufeff") ? 1 : 0;
+        for (int number = 1; number < line; number++) {
+            int newline = input.indexOf('\n', lineStart);
+            if (newline < 0) {
+                return error;
+            }
+            lineStart = newline + 1;
+        }
+        int offset = Math.min(lineStart + column - 1, input.length());
+
+        // Gson reports its reader cursor, which has already consumed some offending tokens.
+        if (reason.equals("End of input") || reason.equals("Unterminated string")
+            || reason.equals("Unterminated escape sequence")) {
+            offset = input.length();
+        } else if (reason.startsWith("Unescaped control characters")) {
+            while (offset < input.length() && input.charAt(offset) >= 0x20) {
+                offset++;
+            }
+            reason = "Unescaped control character in a string";
+        } else if (reason.startsWith("Malformed Unicode escape")) {
+            while (offset < input.length() && Character.digit(input.charAt(offset), 16) >= 0) {
+                offset++;
+            }
+            reason = "Invalid Unicode escape";
+        } else if (reason.startsWith(STRICT_SYNTAX_ERROR)) {
+            int previous = offset - 1;
+            if (afterRoot || (offset > lineStart && "/#';=]".indexOf(input.charAt(offset - 1)) >= 0)) {
+                offset = Math.max(0, previous);
+            } else if (offset > 0 && input.charAt(offset - 1) == ',') {
+                // A comma following '[' or another comma was consumed as a missing array value.
+                previous--;
+                while (previous >= 0 && " \t\r\n".indexOf(input.charAt(previous)) >= 0) {
+                    previous--;
+                }
+                if (previous >= 0 && "[,".indexOf(input.charAt(previous)) >= 0) {
+                    offset--;
+                }
+            }
+            reason = afterRoot ? "Unexpected content after the JSON value" : "Unexpected token in JSON";
+        } else if (offset > lineStart && (reason.equals("Expected ':'") || reason.equals("Expected name")
+            || reason.equals("Unterminated object") || reason.equals("Unterminated array")
+            || reason.equals("Unexpected value") || reason.contains("escape") || reason.startsWith("Nesting limit"))) {
+            offset--;
+        }
+        // Keep the highlight on the whole code point when Gson's cursor follows a high surrogate.
+        if (offset > 0 && offset < input.length() && Character.isSurrogatePair(input.charAt(offset - 1), input.charAt(offset))) {
+            offset--;
+        }
+        reason = switch (reason) {
+            case "End of input" -> "Unexpected end of JSON";
+            case "Unterminated object" -> "Expected ',' or '}'";
+            case "Unterminated array" -> "Expected ',' or ']'";
+            case "Expected name" -> "Expected a quoted property name";
+            default -> reason;
+        };
+        return new ParseError(reason, input, offset, error);
     }
 
     private static Value readValue(JsonReader reader) throws IOException {
@@ -67,7 +176,7 @@ final class JsonDocument {
             case BEGIN_OBJECT -> {
                 reader.beginObject();
                 var members = new ArrayList<Entry>();
-                while (reader.hasNext()) {
+                while (hasNextProperty(reader)) {
                     members.add(new Entry(reader.nextName(), readValue(reader), false));
                 }
                 reader.endObject();
@@ -91,6 +200,21 @@ final class JsonDocument {
             }
             default -> throw new IOException("Expected a JSON value at " + reader.getPath());
         };
+    }
+
+    private static boolean hasNextProperty(JsonReader reader) throws IOException {
+        try {
+            return reader.hasNext();
+        } catch (IOException error) {
+            String message = error.getMessage();
+            if (message != null && message.startsWith(STRICT_SYNTAX_ERROR)) {
+                var location = ERROR_LOCATION.matcher(message);
+                if (location.find()) {
+                    throw new IOException("Expected name" + message.substring(location.start()), error);
+                }
+            }
+            throw error;
+        }
     }
 
     private static Value scalar(Kind kind, String token) {

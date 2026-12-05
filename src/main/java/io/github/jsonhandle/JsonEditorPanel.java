@@ -36,6 +36,7 @@ import javax.swing.event.DocumentEvent;
 import javax.swing.event.TreeModelListener;
 import javax.swing.text.BadLocationException;
 import javax.swing.text.DefaultHighlighter;
+import javax.swing.text.Highlighter;
 import javax.swing.tree.TreeModel;
 import javax.swing.tree.TreePath;
 import javax.swing.tree.TreeSelectionModel;
@@ -44,6 +45,8 @@ import java.awt.FlowLayout;
 import java.awt.Toolkit;
 import java.awt.datatransfer.StringSelection;
 import java.awt.datatransfer.Transferable;
+import java.awt.event.FocusAdapter;
+import java.awt.event.FocusEvent;
 import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.io.IOException;
@@ -72,6 +75,21 @@ final class JsonEditorPanel extends JPanel implements Disposable {
         new DefaultHighlighter.DefaultHighlightPainter(new JBColor(0xFFEB95, 0x695221));
     private static final DefaultHighlighter.DefaultHighlightPainter ACTIVE_MATCH_PAINTER =
         new DefaultHighlighter.DefaultHighlightPainter(new JBColor(0xFF9C9C, 0x962E36));
+    private static final JBColor ERROR_COLOR = new JBColor(0xC62828, 0xFF7373);
+    private static final DefaultHighlighter.DefaultHighlightPainter ERROR_PAINTER =
+        new DefaultHighlighter.DefaultHighlightPainter(new JBColor(0xFFB0B0, 0x803739));
+    private static final Highlighter.HighlightPainter ERROR_MARKER = (graphics, start, end, bounds, component) -> {
+        try {
+            var position = component.modelToView2D(start);
+            if (position != null) {
+                var rectangle = position.getBounds();
+                graphics.setColor(ERROR_COLOR);
+                graphics.fillRect(rectangle.x, rectangle.y, JBUI.scale(3), rectangle.height);
+            }
+        } catch (BadLocationException error) {
+            LOG.warn("Could not draw the JSON error marker.", error);
+        }
+    };
 
     private final Project project;
     final JBTextArea source = new JBTextArea();
@@ -80,15 +98,17 @@ final class JsonEditorPanel extends JPanel implements Disposable {
     private final JPanel searchRow = new JPanel(new BorderLayout(JBUI.scale(6), 0));
     private final JBLabel searchStatus = new JBLabel();
     private final JBLabel status = new JBLabel(" ");
-    private final JButton format = new JButton("Format");
-    private final JButton minify = new JButton("Minify");
+    private final java.awt.Color statusForeground = status.getForeground();
     private final JButton edit = new JButton("Edit Value…");
-    private final Timer refresh = new Timer(250, event -> refreshTree());
+    private final Timer refresh = new Timer(250, event -> refreshAfterEdit());
     private final Timer refreshSearch = new Timer(180, event -> updateSearch());
     private final List<Object> searchHighlights = new ArrayList<>();
     private List<JsonSourceSearch.Range> searchRanges = List.of();
     private int activeMatch;
     private JsonDocument.Value parsed;
+    private boolean replacingSource;
+    private boolean formatAfterInsert;
+    private Object errorHighlight;
 
     JsonEditorPanel(Project project, String initialText) {
         super(new BorderLayout());
@@ -165,13 +185,12 @@ final class JsonEditorPanel extends JPanel implements Disposable {
                 search.getTextEditor(), this);
 
 
-        format.addActionListener(event -> applyFormat(true));
-        minify.addActionListener(event -> applyFormat(false));
         edit.addActionListener(event -> editSelectedValue());
+        var sendCurl = new JButton("Send cURL…");
+        sendCurl.addActionListener(event -> sendCurlRequest());
         var toolbar = new JPanel(new FlowLayout(FlowLayout.LEADING, 4, 2));
-        toolbar.add(format);
-        toolbar.add(minify);
         toolbar.add(edit);
+        toolbar.add(sendCurl);
 
         search.getTextEditor().getEmptyText().setText("Search keys or values");
         search.getTextEditor().getAccessibleContext().setAccessibleName("Search keys or values");
@@ -207,31 +226,96 @@ final class JsonEditorPanel extends JPanel implements Disposable {
         source.getDocument().addDocumentListener(new DocumentAdapter() {
             @Override
             protected void textChanged(@NotNull DocumentEvent event) {
+                if (replacingSource) {
+                    return;
+                }
+                // The IDE can paste directly into the document without calling JTextComponent.paste().
+                if (event.getType() == DocumentEvent.EventType.INSERT && event.getLength() > 1) {
+                    formatAfterInsert = true;
+                }
                 parsed = null;
                 updateActions();
                 refreshSearch.stop();
                 clearSearchHighlights();
+                if (errorHighlight != null) {
+                    clearError();
+                    status.setText(" ");
+                }
                 refresh.restart();
             }
         });
+        source.addFocusListener(new FocusAdapter() {
+            @Override
+            public void focusLost(FocusEvent event) {
+                if (!event.isTemporary()) {
+                    formatSource();
+                }
+            }
+        });
         setSource(initialText);
+        formatSource();
     }
 
     private void setSource(String text) {
         source.setText(text);
         source.setCaretPosition(0);
         refresh.stop();
+        formatAfterInsert = false;
         refreshTree();
+    }
+
+    private void refreshAfterEdit() {
+        boolean needsFormatting = formatAfterInsert;
+        formatAfterInsert = false;
+        refreshTree();
+        if (needsFormatting) {
+            formatSource();
+        }
+    }
+
+    private void formatSource() {
+        if (refresh.isRunning()) {
+            refresh.stop();
+            formatAfterInsert = false;
+            refreshTree();
+        }
+        if (parsed == null) {
+            return;
+        }
+        String formatted = JsonDocument.render(parsed, true);
+        if (formatted.length() > JsonDocument.MAX_INPUT_LENGTH) {
+            status.setText("Valid JSON (formatted text exceeds the editor limit)");
+        } else if (!formatted.equals(source.getText())) {
+            replacingSource = true;
+            try {
+                source.setText(formatted);
+                source.setCaretPosition(0);
+            } finally {
+                replacingSource = false;
+            }
+            updateSearch();
+        }
+    }
+
+    private void sendCurlRequest() {
+        var dialog = new CurlDialog(project);
+        if (dialog.showAndGet()) {
+            var response = dialog.response();
+            setSource(response.text());
+            status.setText("HTTP " + response.status() + (response.formatted()
+                ? " · Valid JSON" : " · Valid JSON (formatted text exceeds the editor limit)"));
+        }
     }
 
     private void refreshTree() {
         String text = source.getText();
+        clearError();
         try {
             parsed = text.isBlank() ? null : JsonDocument.parse(text);
             status.setText(parsed == null ? " " : "Valid JSON");
         } catch (IOException error) {
             parsed = null;
-            status.setText(error.getMessage());
+            showError(text, error);
         }
         tree.setModel(parsed == null ? null : new JsonTreeModel(parsed));
         updateActions();
@@ -239,9 +323,33 @@ final class JsonEditorPanel extends JPanel implements Disposable {
         updateSearch();
     }
 
+    private void clearError() {
+        if (errorHighlight != null) {
+            source.getHighlighter().removeHighlight(errorHighlight);
+            errorHighlight = null;
+        }
+        status.setForeground(statusForeground);
+        status.setToolTipText(null);
+    }
+
+    private void showError(String text, IOException error) {
+        status.setForeground(ERROR_COLOR);
+        status.setText(error.getMessage());
+        status.setToolTipText(error.getMessage());
+        if (!(error instanceof JsonDocument.ParseError parseError)) {
+            return;
+        }
+        int start = parseError.offset();
+        boolean point = start == text.length() || Character.isISOControl(text.charAt(start));
+        int end = point ? start : start + Character.charCount(text.codePointAt(start));
+        try {
+            errorHighlight = source.getHighlighter().addHighlight(start, end, point ? ERROR_MARKER : ERROR_PAINTER);
+        } catch (BadLocationException failure) {
+            LOG.warn("Could not highlight the JSON error location.", failure);
+        }
+    }
+
     private void updateActions() {
-        format.setEnabled(parsed != null);
-        minify.setEnabled(parsed != null);
         var selected = selectedEntry();
         edit.setEnabled(parsed != null && selected != null);
     }
@@ -288,7 +396,9 @@ final class JsonEditorPanel extends JPanel implements Disposable {
     }
 
     private void clearSearchHighlights() {
-        source.getHighlighter().removeAllHighlights();
+        for (Object highlight : searchHighlights) {
+            source.getHighlighter().removeHighlight(highlight);
+        }
         searchHighlights.clear();
         searchRanges = List.of();
         activeMatch = 0;
@@ -353,18 +463,6 @@ final class JsonEditorPanel extends JPanel implements Disposable {
         searchStatus.setText((activeMatch + 1) + " / " + searchRanges.size());
     }
 
-    private void applyFormat(boolean pretty) {
-        if (parsed == null) {
-            return;
-        }
-        String text = JsonDocument.render(parsed, pretty);
-        if (text.length() > JsonDocument.MAX_INPUT_LENGTH) {
-            status.setText("Formatted JSON exceeds the editor limit.");
-            return;
-        }
-        setSource(text);
-    }
-
     private void editSelectedValue() {
         TreePath path = tree.getSelectionPath();
         if (parsed == null || path == null) {
@@ -378,6 +476,7 @@ final class JsonEditorPanel extends JPanel implements Disposable {
         TreePath parentPath = path.getParentPath();
         if (parentPath == null) {
             setSource(dialog.input.getText());
+            formatSource();
             return;
         }
         var parent = (JsonDocument.Entry) parentPath.getLastPathComponent();

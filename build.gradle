@@ -2,7 +2,7 @@ plugins {
     id 'java'
 }
 
-version = '0.1.5'
+version = '0.1.6'
 
 def studioHome = providers.gradleProperty('studioHome')
     .orElse(providers.environmentVariable('ANDROID_STUDIO_HOME'))
