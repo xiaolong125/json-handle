@@ -22,7 +22,8 @@ java {
 
 tasks.named('compileJava') {
     doFirst {
-        if (!file(studioHome.get() + '/lib/app.jar').isFile()) {
+        def studioLib = file(studioHome.get() + '/lib')
+        if (!new File(studioLib, 'app.jar').isFile() && !new File(studioLib, 'app-backend.jar').isFile()) {
             throw new GradleException('Set -PstudioHome to the Android Studio installation directory (Contents on macOS).')
         }
     }

@@ -4,7 +4,7 @@
 
 ## 安装
 
-支持 Android Studio 2026.1.x（IDE 构建号 261）。在 **Settings → Plugins → ⚙ → Install Plugin from Disk…** 选择 `build/distributions/json-handle-0.1.4.zip`，按 IDE 提示重启。
+支持 Android Studio 2026.1.x 和 2026.2.x（IDE 构建号 261 和 262）。在 **Settings → Plugins → ⚙ → Install Plugin from Disk…** 选择 `build/distributions/json-handle-0.1.4.zip`，按 IDE 提示重启。
 
 ## 使用
 
@@ -20,7 +20,7 @@
 
 ## 构建
 
-使用 JDK 21、Gradle 9.6.1 和本机 Android Studio 2026.1.x。macOS 默认从 `/Applications/Android Studio.app/Contents` 读取 IDE SDK，可通过 `ANDROID_STUDIO_HOME` 或 `-PstudioHome` 指定包含 `lib` 的 IDE 安装目录。
+使用 Gradle 9.6.1 和本机 Android Studio。使用 2026.1.x SDK 时可用 JDK 21，使用 2026.2.x SDK 时将 `JAVA_HOME` 指向 IDE 自带的 JDK 25。插件以 Java 21 为编译目标。macOS 默认从 `/Applications/Android Studio.app/Contents` 读取 IDE SDK，可通过 `ANDROID_STUDIO_HOME` 或 `-PstudioHome` 指定包含 `lib` 的 IDE 安装目录。
 
 ```sh
 gradle --offline buildPlugin

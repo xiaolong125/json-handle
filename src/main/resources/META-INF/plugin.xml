@@ -3,7 +3,7 @@
     <name>JSON Handle</name>
     <vendor>JSON Handle</vendor>
     <version>0.1.4</version>
-    <idea-version since-build="261" until-build="261.*"/>
+    <idea-version since-build="261" until-build="262.*"/>
     <depends>com.intellij.modules.platform</depends>
     <description><![CDATA[
         Browse and edit JSON in a live tree, format or minify it, and convert Unicode, Base64, and URL components.
